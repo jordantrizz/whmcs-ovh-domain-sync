@@ -1,0 +1,24 @@
+{
+    "name": "lmtca/whmcs-ovh-domain-sync",
+    "description": "Read-only WHMCS registrar module that syncs domain expiry, status and nameservers from OVHcloud",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": ">=7.4",
+        "ovh/ovh": "^3.5"
+    },
+    "scripts": {
+        "post-install-cmd": ["@php scripts/prune-vendor.php"],
+        "post-update-cmd": ["@php scripts/prune-vendor.php"]
+    },
+    "config": {
+        "vendor-dir": "modules/registrars/ovhsync/vendor",
+        "platform": {
+            "php": "7.4.33"
+        },
+        "prepend-autoloader": false,
+        "optimize-autoloader": true,
+        "preferred-install": "dist",
+        "sort-packages": true
+    }
+}
