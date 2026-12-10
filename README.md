@@ -22,7 +22,7 @@ sent, as a second guard behind the read-only API key.
 | WHMCS function | Behaviour |
 |----------------|-----------|
 | Test Connection | Signed `GET /domain`; success, or the OVH error with secrets shown as `***` |
-| Sync (Domain Sync cron, admin "Sync") | Expiry date from `serviceInfos.expiration`. Status `ok` → active, `expired` → expired, any other status → expiry date only, logged. A 404 returns an error and leaves the domain alone: it **never** marks a domain transferred away, since a 404 can mean a typo, the wrong account or an API problem |
+| Sync (Domain Sync task) | Expiry date from `serviceInfos.expiration`. Status `ok` → active, `expired` → expired, any other status → expiry date only, logged. WHMCS sets Next Due Date from that expiry date when **Sync Next Due Date** is on. A 404 returns an error and leaves the domain alone: it **never** marks a domain transferred away, since a 404 can mean a typo, the wrong account or an API problem |
 | TransferSync | Completed (with expiry date) once the domain shows `ok` in the account; a 404 or other status is left pending. It never reports a failed transfer, as no OVH signal for that is known |
 | GetNameservers | Shows ns1 to ns5 in the client and admin areas, read-only |
 | RenewDomain | Returns `Manual renewal required at OVH`. See [Manual renewal](#manual-renewal) |
@@ -110,21 +110,82 @@ or consolidate them into the one account.
 1. In **Configuration > System Settings > Domain Pricing**, set **OVH Sync
    (read-only)** as the registrar for the OVH TLDs, and assign it to existing
    OVH domains (bulk-edit the domains, or edit each domain's registrar).
-2. In **Configuration > System Settings > Automation Settings**, turn on
-   **Domain Sync** and **Sync Next Due Date**, so Next Due Date moves with the
-   expiry date and renewal invoices go out from it as before.
-3. WHMCS's daily cron then calls Sync for a batch of active domains and
-   TransferSync for pending transfers. Each call makes one `/auth/time` read
-   and one or a few signed `GET` calls. Errors stay in the module log and the
-   domain is retried on the next run.
+2. In **Configuration > System Settings > Automation Settings**, under **Domain
+   Sync Settings**, tick **Domain Sync Enabled** and **Sync Next Due Date**, and
+   set the days field to `0` so Next Due Date equals the expiry date. Leave
+   **Domain Sync Notify Only** unticked. Renewal invoices then go out from Next
+   Due Date as before.
+3. WHMCS calls Sync for a rotating batch of up to 50 Active and 50 Pending
+   Registration domains plus every Pending Transfer domain, and TransferSync for
+   pending transfers. Only domains whose Registrar is **OVH Sync (read-only)**
+   are included. Each call makes one `/auth/time` read and one or a few signed
+   `GET` calls. Errors stay in the module log and the domain is retried on the
+   next run.
 
-Try it on two or three domains first: open each domain in the admin area and
-run a manual sync, then check that the expiry date and Next Due Date match the
-OVH control panel.
+Try it on two or three domains first: correct them as described in [Syncing an
+existing domain's expiry](#syncing-an-existing-domains-expiry), then check that
+the expiry date and Next Due Date match the OVH control panel.
 
 Keep OVH auto-renew **off** for client domains you bill through WHMCS, so OVH
 never renews a domain the client has not paid for. The module reads the
 setting but never changes it.
+
+## Syncing an existing domain's expiry
+
+A domain switched from another registrar keeps the expiry date and Next Due Date
+WHMCS had before the switch until one sync runs. Correct it once, then let the
+cron keep it right.
+
+Next Due Date is WHMCS's calculation, not the module's: WHMCS documents no
+next-due-date field in the Sync return and does not read one, so it derives Next
+Due Date from the expiry date that Sync returns when **Sync Next Due Date** is
+on. The module returns the expiry date and status from OVH.
+
+1. **Assign the module and the status.** Open **Clients > View/Search Clients**,
+   open the client, choose the **Domains** tab and the domain, set **Registrar**
+   to **OVH Sync (read-only)** and **Status** to **Active**, and click **Save
+   Changes**. WHMCS only calls the module assigned to the domain; a domain with
+   Registrar **None** reports "Sync Not Supported by Registrar Module".
+2. **Correct the dates once.** On the same page, set **Expiry Date** and **Next
+   Due Date** to the expiry date in the OVH control panel, then click **Save
+   Changes**. Moving Next Due Date can cause WHMCS to raise a renewal invoice on
+   the next cron run (it generates invoices in advance of Next Due Date), so
+   check the client's invoices afterwards.
+3. **Enable the sync.** In **Configuration > System Settings > Automation
+   Settings**, under **Domain Sync Settings**, tick **Domain Sync Enabled** and
+   **Sync Next Due Date** and set the days field to `0` (or the lead time you
+   bill at). Leave **Domain Sync Notify Only** unticked and click **Save
+   Changes**.
+4. **Force a run.** The next domain sync task does it; to run it now on the
+   server:
+
+   ```bash
+   php -q /path/to/whmcs/crons/cron.php do --DomainStatusSync -vvv
+   ```
+
+   `do` forces the task regardless of its hourly schedule, and it processes up to
+   50 Active and 50 Pending Registration domains per run, so a large portfolio
+   takes several runs. The WHMCS admin domain page has no per-domain Sync button
+   (its Module Commands list is fixed, and this module adds no custom button), so
+   use the task above or the WHMCS MCP `sync_domain` helper, which triggers the
+   same Sync for one domain.
+
+### When the expiry stays wrong
+
+- **Registrar** is **OVH Sync (read-only)**. A domain on another module or on
+  **None** is never passed to this module.
+- **Status** is **Active**, **Pending Registration** or **Pending Transfer**.
+  Expired, Cancelled and Transferred Away domains are not synced.
+- **Domain Sync Enabled** is ticked, **Domain Sync Notify Only** is not, and the
+  task has run; **Utilities > Automation Status** and the Domain Synchronisation
+  report email show each run.
+- The module settings hold the **Endpoint** and the keys of the account that
+  holds the domain. A 404 in the sync error or the Module Log means OVH does not
+  know the domain in this account: check the spelling, or the domain is in
+  another OVH account or region (see the one-account limit above). The module
+  leaves such a domain unchanged.
+- **Configuration > System Logs > Module Log** shows each signed `GET` and OVH's
+  answer; **Debug logging** in the module settings adds the response body.
 
 ## Manual renewal
 
