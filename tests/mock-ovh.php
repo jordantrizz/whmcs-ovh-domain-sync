@@ -2,14 +2,17 @@
 /**
  * Mock OVH API for the offline test harness: a router for `php -S`.
  *
- * Implements only the read-only endpoints the module uses, checks the
- * X-Ovh-Signature $1$ value against the fixture credentials, and records
- * every request (method, path, body length) as one JSON line in the file
- * named by MOCK_OVH_REQUEST_LOG.
+ * Implements the read-only endpoints the module uses plus exactly one write
+ * route, PUT /1.0/domain/{domain}/serviceInfos. Every other verb and every
+ * other write path is refused. It checks the X-Ovh-Signature $1$ value
+ * against the fixture credentials and records every request (method, path,
+ * body length, body) as one JSON line in the file named by
+ * MOCK_OVH_REQUEST_LOG.
  *
  * Environment:
  *   MOCK_OVH_REQUEST_LOG   request log file (required)
  *   MOCK_OVH_TIME_OFFSET   seconds the mock clock runs ahead of the host (default 0)
+ *   MOCK_OVH_STATE_FILE    JSON state file for writes (optional; defaults to fixtures)
  *
  * All names are fixtures: reserved .example domains and placeholder keys.
  */
@@ -28,6 +31,7 @@ if ($logFile) {
         'method' => $method,
         'path' => $path,
         'bodyLength' => strlen((string) $body),
+        'body' => (string) $body,
     )) . "\n", FILE_APPEND | LOCK_EX);
 }
 
@@ -39,8 +43,46 @@ function mock_reply($status, $data)
     exit;
 }
 
-if ($method !== 'GET') {
-    mock_reply(405, array('message' => 'Mock OVH API is read-only'));
+function mock_state_file()
+{
+    $file = getenv('MOCK_OVH_STATE_FILE');
+    return $file ? $file : '';
+}
+
+function mock_domains()
+{
+    $file = mock_state_file();
+    if ($file !== '' && is_file($file)) {
+        $decoded = json_decode((string) file_get_contents($file), true);
+        if (is_array($decoded)) {
+            return $decoded;
+        }
+    }
+    return fixture_domains();
+}
+
+function mock_save_domains($domains)
+{
+    $file = mock_state_file();
+    if ($file !== '') {
+        file_put_contents($file, json_encode($domains), LOCK_EX);
+    }
+}
+
+function mock_service_infos($name, $domain)
+{
+    return array(
+        'domain' => $name,
+        'expiration' => $domain['expiration'],
+        'status' => $domain['status'],
+        'renewalType' => isset($domain['renewalType']) ? $domain['renewalType'] : 'manual',
+        'possibleRenewPeriod' => isset($domain['possibleRenewPeriod']) ? $domain['possibleRenewPeriod'] : array(12),
+        'renew' => $domain['renew'],
+    );
+}
+
+if ($method !== 'GET' && $method !== 'PUT') {
+    mock_reply(405, array('message' => 'Mock OVH API only accepts GET and the single serviceInfos PUT route'));
 }
 if (strpos($path, '/1.0/') !== 0) {
     mock_reply(404, array('message' => 'Unknown API version'));
@@ -49,6 +91,9 @@ $route = substr($path, 4);
 
 // Unauthenticated: the module reads it to correct clock drift.
 if ($route === '/auth/time') {
+    if ($method !== 'GET') {
+        mock_reply(405, array('message' => 'Mock OVH API only serves /auth/time as GET'));
+    }
     http_response_code(200);
     header('Content-Type: application/json; charset=utf-8');
     echo $now;
@@ -78,7 +123,42 @@ if (!hash_equals($expected, (string) $signature)) {
     mock_reply(400, array('errorCode' => 'INVALID_SIGNATURE', 'message' => 'Invalid signature'));
 }
 
-$domains = fixture_domains();
+if ($method === 'PUT') {
+    if (!preg_match('#^/domain/([^/]+)/serviceInfos$#', $route, $m)) {
+        mock_reply(405, array('message' => 'Mock OVH API only permits the serviceInfos write route'));
+    }
+    $name = rawurldecode($m[1]);
+    $domains = mock_domains();
+    if (!isset($domains[$name])) {
+        mock_reply(404, array('message' => 'The requested object (domain = ' . $name . ') does not exist'));
+    }
+    if (!empty($domains[$name]['nonEditableRenew'])) {
+        mock_reply(400, array('message' => 'The renew block is not editable for this domain'));
+    }
+    $decoded = json_decode((string) $body, true);
+    if (!is_array($decoded) || array_keys($decoded) !== array('renew') || !is_array($decoded['renew'])) {
+        mock_reply(400, array('message' => 'The serviceInfos write must contain only renew'));
+    }
+    $renew = $decoded['renew'];
+    $keys = array('automatic', 'manualPayment', 'forced', 'period', 'deleteAtExpiration');
+    if (array_keys($renew) !== $keys) {
+        mock_reply(400, array('message' => 'The renew block must contain automatic, manualPayment, forced, period and deleteAtExpiration'));
+    }
+    if (!is_bool($renew['automatic']) || !is_bool($renew['manualPayment']) || !is_bool($renew['forced']) || !is_bool($renew['deleteAtExpiration'])) {
+        mock_reply(400, array('message' => 'Renew flags must be booleans'));
+    }
+    if (!is_int($renew['period']) || $renew['period'] <= 0) {
+        mock_reply(400, array('message' => 'Renew period must be a positive integer'));
+    }
+    if ($renew['deleteAtExpiration'] !== false) {
+        mock_reply(400, array('message' => 'Refusing deleteAtExpiration:true'));
+    }
+    $domains[$name]['renew'] = $renew;
+    mock_save_domains($domains);
+    mock_reply(200, mock_service_infos($name, $domains[$name]));
+}
+
+$domains = mock_domains();
 
 if ($route === '/domain') {
     mock_reply(200, array_keys($domains));
@@ -96,12 +176,7 @@ if (preg_match('#^/domain/([^/]+)(/serviceInfos|/nameServer(?:/(\d+))?)?$#', $ro
         mock_reply(200, array('domain' => $name, 'expirationDate' => $domain['expiration'], 'state' => 'ok', 'nameServerType' => 'external'));
     }
     if ($sub === '/serviceInfos') {
-        mock_reply(200, array(
-            'domain' => $name,
-            'expiration' => $domain['expiration'],
-            'status' => $domain['status'],
-            'renew' => array('automatic' => false, 'manualPayment' => true, 'forced' => false, 'period' => 12, 'deleteAtExpiration' => false),
-        ));
+        mock_reply(200, mock_service_infos($name, $domain));
     }
     if ($sub === '/nameServer') {
         mock_reply(200, array_keys($domain['nameservers']));
